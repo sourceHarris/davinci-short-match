@@ -1,0 +1,9 @@
+# Python environment (big, each PC makes its own)
+.venv/
+
+# Images and generated data
+data/
+
+# Python cache files
+__pycache__/
+*.pyc
