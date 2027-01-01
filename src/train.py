@@ -44,7 +44,7 @@ def validate(model, loader, device):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--epochs", type=int, default=100)
+    parser.add_argument("--epochs", type=int, default=200)
     parser.add_argument("--batch-size", type=int, default=32)
     parser.add_argument("--lr", type=float, default=1e-3)
     parser.add_argument("--out", type=Path, default=MODEL_PATH)
@@ -54,7 +54,10 @@ def main():
     device = "cuda" if torch.cuda.is_available() else "cpu"
     train_paths, val_paths = split_photos()
     train_loader = DataLoader(ShotMatchDataset(train_paths), args.batch_size, shuffle=True)
-    val_loader = DataLoader(ShotMatchDataset(val_paths, fixed_grades=True), args.batch_size)
+    same_loader, different_loader = (
+        DataLoader(ShotMatchDataset(val_paths, pairs, fixed=True), args.batch_size)
+        for pairs in ("same", "different")
+    )
 
     model = ShotMatchModel(pretrained=True).to(device)
     optimizer = torch.optim.Adam(model.parameters(), lr=args.lr)
@@ -66,13 +69,16 @@ def main():
     start = time.time()
     for epoch in range(1, args.epochs + 1):
         train_loss = train_one_epoch(model, train_loader, optimizer, device)
-        val_loss = validate(model, val_loader, device)
+        same_loss = validate(model, same_loader, device)
+        different_loss = validate(model, different_loader, device)
+        val_loss = (same_loss + different_loss) / 2
         scheduler.step()
         if val_loss < best:
             best = val_loss
             torch.save(model.state_dict(), args.out)
-        if epoch == 1 or epoch % 5 == 0 or epoch == args.epochs:
-            print(f"epoch {epoch:3d}  train {train_loss:.4f}  val {val_loss:.4f}  "
+        if epoch == 1 or epoch % 10 == 0 or epoch == args.epochs:
+            print(f"epoch {epoch:3d}  train {train_loss:.4f}  val same {same_loss:.4f}  "
+                  f"val different {different_loss:.4f}  "
                   f"best {best:.4f}  {time.time() - start:.0f}s", flush=True)
     print(f"Saved the best model (val {best:.4f}) to {args.out}")
 

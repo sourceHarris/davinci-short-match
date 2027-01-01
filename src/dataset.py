@@ -51,30 +51,60 @@ def split_photos(folder=STOCK_DIR):
     return paths[VAL_COUNT:], paths[:VAL_COUNT]
 
 
-def load_photo(path):
-    """Load a photo as a (3, 224, 224) tensor of whole numbers 0-255."""
+def load_photo(path, size):
+    """Load a photo as a (3, size, size) tensor of whole numbers 0-255."""
     with Image.open(path) as photo:
-        return pil_to_tensor(photo.convert("RGB").resize((IMAGE_SIZE, IMAGE_SIZE)))
+        return pil_to_tensor(photo.convert("RGB").resize((size, size)))
+
+
+def different_crops(photo, generator=None):
+    """Cut two 224 x 224 squares that never overlap from a 448 x 448 photo.
+
+    One comes from each half (left/right or top/bottom), at a random position
+    along that half, like two shots from the same scene.
+    """
+    vertical_split, a_first = (torch.rand(2, generator=generator) < 0.5).tolist()
+    slide_a, slide_b = torch.randint(0, IMAGE_SIZE + 1, (2,), generator=generator).tolist()
+    half_a, half_b = (0, IMAGE_SIZE) if a_first else (IMAGE_SIZE, 0)
+
+    def cut(half, slide):
+        top, left = (slide, half) if vertical_split else (half, slide)
+        return photo[:, top:top + IMAGE_SIZE, left:left + IMAGE_SIZE]
+
+    return cut(half_a, slide_a), cut(half_b, slide_b)
 
 
 class ShotMatchDataset(Dataset):
-    """Gives (A, B, params), where A is photo B with the grade `params` applied.
+    """Gives (A, B, params), where `params` is the grade that makes B match A.
 
-    Training uses a new random grade every time a photo is read. With
-    fixed_grades=True each photo always gets the same grade, so validation
-    scores can be compared fairly between epochs.
+    pairs: "same"      - A and B are the same whole photo
+           "different" - A and B are different parts of the photo
+           "mix"       - half of each, chosen at random (for training)
+    fixed: False - new random grade and crops every time (for training)
+           True  - always the same ones, so scores can be compared fairly
     """
 
-    def __init__(self, paths, fixed_grades=False):
-        # Small enough to keep in memory: 254 photos take about 38 MB.
-        self.photos = [load_photo(path) for path in paths]
-        self.fixed_grades = fixed_grades
+    def __init__(self, paths, pairs="mix", fixed=False):
+        if pairs not in ("same", "different", "mix"):
+            raise ValueError(f"Unknown pairs setting: {pairs}")
+        # Small enough to keep in memory: 254 photos take about 190 MB.
+        self.whole = [load_photo(path, IMAGE_SIZE) for path in paths]
+        self.large = [load_photo(path, IMAGE_SIZE * 2) for path in paths]
+        self.pairs = pairs
+        self.fixed = fixed
 
     def __len__(self):
-        return len(self.photos)
+        return len(self.whole)
 
     def __getitem__(self, index):
-        b = self.photos[index].float() / 255
-        generator = torch.Generator().manual_seed(index) if self.fixed_grades else None
+        generator = torch.Generator().manual_seed(index) if self.fixed else None
         params = random_grade(generator)
-        return apply_grade(b, params), b, params
+        pairs = self.pairs
+        if pairs == "mix":
+            pairs = "same" if torch.rand(1, generator=generator) < 0.5 else "different"
+
+        if pairs == "same":
+            a = b = self.whole[index]
+        else:
+            a, b = different_crops(self.large[index], generator)
+        return apply_grade(a.float() / 255, params), b.float() / 255, params
