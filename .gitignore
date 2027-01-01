@@ -7,3 +7,6 @@ data/
 # Python cache files
 __pycache__/
 *.pyc
+
+# Trained models (about 45 MB each)
+models/
