@@ -14,13 +14,14 @@ from PIL import Image
 from skimage.color import deltaE_ciede2000, lab2rgb, rgb2lab
 
 from dataset import ShotMatchDataset, apply_grade, different_crops, random_grade, split_photos
+from exact import exact_match
 from looks import apply_lut, random_looks
 from model import MIDDLE, LutModel, ShotMatchModel
 from train import MODEL_PATH
 from train_lut import LUT_MODEL_PATH
 
 PICTURE_DIR = Path(__file__).resolve().parent.parent / "data"
-METHODS = ["No correction", "Lab transfer", "9 numbers", "3D LUT"]
+METHODS = ["No correction", "Lab transfer", "9 numbers", "3D LUT", "Automatic"]  # Automatic = what the app does
 
 
 def lab_transfer(a, b):
@@ -84,12 +85,14 @@ def evaluate(numbers_model, lut_model, photos, pairs):
         for name, look in make_tests(params, i).items():
             reference = look(a)
             lut = lut_model(reference[None], b[None])
+            exact = exact_match(reference, b, lut[0])
             result = {
                 "Reference (A)": to_array(reference),
                 "No correction": to_array(b),
                 "Lab transfer": lab_transfer(to_array(reference), to_array(b)),
                 "9 numbers": to_array(apply_grade(b, numbers_model.predict(reference[None], b[None])[0])),
                 "3D LUT": to_array(apply_lut(b[None], lut)[0]),
+                "Automatic": to_array(apply_lut(b[None], lut if exact is None else exact[None])[0]),
                 # A may show a different part of the photo, so compare with B + the true look.
                 "Correct answer": to_array(look(b)),
             }
@@ -114,6 +117,7 @@ def load(model, path):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--folder", type=Path, help="test on the images in this folder instead")
+    parser.add_argument("--pairs", choices=["same", "different"], help="run only one of the two tests")
     args = parser.parse_args()
 
     paths = split_photos()[1]
@@ -124,13 +128,13 @@ def main():
     photos = ShotMatchDataset(paths)
     numbers_model, lut_model = load(ShotMatchModel(), MODEL_PATH), load(LutModel(), LUT_MODEL_PATH)
 
-    for pairs in ("same", "different"):
+    for pairs in [args.pairs] if args.pairs else ["same", "different"]:
         print(f"\n{pairs.capitalize()} content in A and B: mean Delta E (worst photo), {len(photos)} photos")
         print(f"{'':<20}" + "".join(f"{method:>16}" for method in METHODS))
         for name, (images, scores) in evaluate(numbers_model, lut_model, photos, pairs).items():
             cells = [f"{column.mean():.2f} ({column.max():.1f})" for column in scores.T]
             print(f"{name:<20}" + "".join(f"{cell:>16}" for cell in cells))
-            # Show the LUT model's best, middle and worst photo, so the picture is honest.
+            # Show the automatic result's best, middle and worst photo, so the picture is honest.
             order = scores[:, -1].argsort()
             file = f"lut_{label}_{pairs}_{name.split(' (')[0].replace(' ', '_')}.png"
             save_picture(images, [order[0], order[len(order) // 2], order[-1]], PICTURE_DIR / file)

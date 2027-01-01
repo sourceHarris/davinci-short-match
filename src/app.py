@@ -16,6 +16,7 @@ from PIL import Image, ImageOps
 from torchvision.transforms.functional import pil_to_tensor, to_pil_image
 
 from dataset import IMAGE_SIZE
+from exact import exact_match
 from looks import apply_lut, resize_lut
 from model import LutModel
 from train_lut import LUT_MODEL_PATH
@@ -61,7 +62,14 @@ def page():
 def match(reference: UploadFile, shot: UploadFile):
     a = read_image(reference, "The reference frame")
     b = read_image(shot, "The shot to match")
-    lut = model(to_model_input(a), to_model_input(b))
+    small_a, small_b = to_model_input(a), to_model_input(b)
+    lut = model(small_a, small_b)
+    # If both images show the same frame, calculate the LUT from the pixels instead.
+    exact = None
+    if abs(a.width / a.height - b.width / b.height) < 0.01:
+        exact = exact_match(small_a[0], small_b[0], lut[0])
+    if exact is not None:
+        lut = exact[None]
 
     # Predict on the small copy, but correct the full-size frame.
     corrected = apply_lut(pil_to_tensor(b).float()[None] / 255, lut)[0]
@@ -72,6 +80,7 @@ def match(reference: UploadFile, shot: UploadFile):
     rows = resize_lut(lut[0], CUBE_SIZE).permute(1, 2, 3, 0).flatten()
     return {
         "image": "data:image/png;base64," + base64.b64encode(buffer.getvalue()).decode(),
+        "exact": exact is not None,
         "lut_size": CUBE_SIZE,
         "lut": [round(value, 5) for value in rows.tolist()],
     }
