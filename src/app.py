@@ -1,4 +1,4 @@
-"""Demo web app: upload two frames, get the 9 grade numbers and the corrected frame.
+"""Demo web app: upload two frames, get a 3D LUT and the corrected frame.
 
 Run from the project folder: python src/app.py
 Then open http://127.0.0.1:8000 (only this computer can reach it).
@@ -15,17 +15,19 @@ from fastapi.responses import FileResponse
 from PIL import Image, ImageOps
 from torchvision.transforms.functional import pil_to_tensor, to_pil_image
 
-from dataset import IMAGE_SIZE, apply_grade
-from model import ShotMatchModel
-from train import MODEL_PATH
+from dataset import IMAGE_SIZE
+from looks import apply_lut, resize_lut
+from model import LutModel
+from train_lut import LUT_MODEL_PATH
 
 PAGE = Path(__file__).resolve().parent / "index.html"
 MAX_BYTES = 30 * 1024 * 1024
 MAX_PIXELS = 4096 * 2304  # a little more than a 4K frame
+CUBE_SIZE = 33  # a common LUT size that Resolve reads
 
 app = FastAPI(title="Shot Match")
-model = ShotMatchModel()
-model.load_state_dict(torch.load(MODEL_PATH, map_location="cpu", weights_only=True))
+model = LutModel()
+model.load_state_dict(torch.load(LUT_MODEL_PATH, map_location="cpu", weights_only=True))
 model.eval()
 
 
@@ -55,22 +57,23 @@ def page():
 
 
 @app.post("/match")
+@torch.inference_mode()
 def match(reference: UploadFile, shot: UploadFile):
     a = read_image(reference, "The reference frame")
     b = read_image(shot, "The shot to match")
-    params = model.predict(to_model_input(a), to_model_input(b))[0]
+    lut = model(to_model_input(a), to_model_input(b))
 
     # Predict on the small copy, but correct the full-size frame.
-    corrected = apply_grade(pil_to_tensor(b).float() / 255, params)
+    corrected = apply_lut(pil_to_tensor(b).float()[None] / 255, lut)[0]
     buffer = io.BytesIO()
     to_pil_image((corrected * 255).round().byte()).save(buffer, "PNG", compress_level=1)
 
-    numbers = [round(value, 3) for value in params.tolist()]
+    # The page mixes in the original for the strength slider, so it needs the LUT values.
+    rows = resize_lut(lut[0], CUBE_SIZE).permute(1, 2, 3, 0).flatten()
     return {
-        "lift": numbers[0:3],
-        "gamma": numbers[3:6],
-        "gain": numbers[6:9],
         "image": "data:image/png;base64," + base64.b64encode(buffer.getvalue()).decode(),
+        "lut_size": CUBE_SIZE,
+        "lut": [round(value, 5) for value in rows.tolist()],
     }
 
 

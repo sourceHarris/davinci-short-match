@@ -1,6 +1,7 @@
-"""Compare our model with a simple Lab colour transfer, using Delta E (CIEDE2000).
+"""Compare our two models with a simple Lab colour transfer, using Delta E (CIEDE2000).
 
 Run from the project folder: python src/evaluate.py
+Test on your own frames: python src/evaluate.py --folder path/to/frames
 Lower Delta E is better: 0 means identical colours.
 """
 
@@ -12,12 +13,14 @@ import torch
 from PIL import Image
 from skimage.color import deltaE_ciede2000, lab2rgb, rgb2lab
 
-from dataset import ShotMatchDataset, apply_grade, split_photos
-from model import ShotMatchModel
+from dataset import ShotMatchDataset, apply_grade, different_crops, random_grade, split_photos
+from looks import apply_lut, random_looks
+from model import MIDDLE, LutModel, ShotMatchModel
 from train import MODEL_PATH
+from train_lut import LUT_MODEL_PATH
 
 PICTURE_DIR = Path(__file__).resolve().parent.parent / "data"
-METHODS = ["No correction", "Lab transfer", "Our model"]
+METHODS = ["No correction", "Lab transfer", "9 numbers", "3D LUT"]
 
 
 def lab_transfer(a, b):
@@ -42,23 +45,58 @@ def to_array(tensor):
     return tensor.permute(1, 2, 0).double().numpy()
 
 
-def evaluate(model, dataset):
-    """Return one dictionary of images per photo, and a (photos, 3) array of Delta E."""
-    images, scores = [], []
-    for i in range(len(dataset)):
-        a, b, params = dataset[i]
-        predicted = model.predict(a[None], b[None])[0]
-        result = {
-            "Reference (A)": to_array(a),
-            "No correction": to_array(b),
-            "Lab transfer": lab_transfer(to_array(a), to_array(b)),
-            "Our model": to_array(apply_grade(b, predicted)),
-            # A may show a different part of the photo, so compare with B + the true grade.
-            "Correct answer": to_array(apply_grade(b, params)),
-        }
-        scores.append([delta_e(result[name], result["Correct answer"]) for name in METHODS])
-        images.append(result)
-    return images, np.array(scores)
+def film_look(image):
+    """A film-style look that is NOT used in training, so it is a fair test.
+
+    Colours mix a little, each channel has its own soft curve, blacks are lifted
+    and blue-ish, whites are warm.
+    """
+    mix = torch.tensor([[0.86, 0.10, 0.04], [0.05, 0.88, 0.07], [0.03, 0.12, 0.85]])
+    steep = torch.tensor([5.2, 4.8, 4.3])[:, None, None]
+    middle = torch.tensor([0.44, 0.46, 0.49])[:, None, None]
+    low, high = torch.sigmoid(-steep * middle), torch.sigmoid(steep * (1 - middle))
+    x = torch.einsum("ij,jhw->ihw", mix, image)
+    x = (torch.sigmoid(steep * (x - middle)) - low) / (high - low)
+    x = torch.tensor([0.03, 0.045, 0.06])[:, None, None] + x * torch.tensor([0.93, 0.89, 0.80])[:, None, None]
+    light = x.mean(dim=0, keepdim=True)
+    return (light + (x - light) * 1.15).clamp(0, 1)
+
+
+def make_tests(params, index):
+    """The looks we test. params: the 9 random numbers for this photo."""
+    lut = random_looks(1, generator=torch.Generator().manual_seed(1000 + index))
+    return {
+        "small grade": lambda x: apply_grade(x, params),
+        "strong grade (2x)": lambda x: apply_grade(x, MIDDLE + (params - MIDDLE) * 2),
+        "film look": film_look,
+        "random look": lambda x: apply_lut(x[None], lut)[0],
+    }
+
+
+def evaluate(numbers_model, lut_model, photos, pairs):
+    """Return {test name: (images, scores)}. scores: one row per photo, one column per method."""
+    results = {}
+    for i in range(len(photos)):
+        generator = torch.Generator().manual_seed(i)  # same grade and crops every time
+        params = random_grade(generator)
+        a, b = (photos.whole[i],) * 2 if pairs == "same" else different_crops(photos.large[i], generator)
+        a, b = a.float() / 255, b.float() / 255
+        for name, look in make_tests(params, i).items():
+            reference = look(a)
+            lut = lut_model(reference[None], b[None])
+            result = {
+                "Reference (A)": to_array(reference),
+                "No correction": to_array(b),
+                "Lab transfer": lab_transfer(to_array(reference), to_array(b)),
+                "9 numbers": to_array(apply_grade(b, numbers_model.predict(reference[None], b[None])[0])),
+                "3D LUT": to_array(apply_lut(b[None], lut)[0]),
+                # A may show a different part of the photo, so compare with B + the true look.
+                "Correct answer": to_array(look(b)),
+            }
+            images, scores = results.setdefault(name, ([], []))
+            images.append(result)
+            scores.append([delta_e(result[method], result["Correct answer"]) for method in METHODS])
+    return {name: (images, np.array(scores)) for name, (images, scores) in results.items()}
 
 
 def save_picture(images, rows, path):
@@ -67,29 +105,36 @@ def save_picture(images, rows, path):
     Image.fromarray((grid * 255).round().astype(np.uint8)).save(path)
 
 
+def load(model, path):
+    model.load_state_dict(torch.load(path, map_location="cpu", weights_only=True))
+    return model.eval()
+
+
+@torch.no_grad()
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--model", type=Path, default=MODEL_PATH)
+    parser.add_argument("--folder", type=Path, help="test on the images in this folder instead")
     args = parser.parse_args()
 
-    model = ShotMatchModel()
-    model.load_state_dict(torch.load(args.model, map_location="cpu", weights_only=True))
-    model.eval()
-    _, val_paths = split_photos()
+    paths = split_photos()[1]
+    label = "val"
+    if args.folder:
+        paths = sorted(p for p in args.folder.iterdir() if p.suffix.lower() in (".png", ".jpg", ".jpeg"))
+        label = "folder"
+    photos = ShotMatchDataset(paths)
+    numbers_model, lut_model = load(ShotMatchModel(), MODEL_PATH), load(LutModel(), LUT_MODEL_PATH)
 
     for pairs in ("same", "different"):
-        images, scores = evaluate(model, ShotMatchDataset(val_paths, pairs, fixed=True))
-        print(f"\nTest: {pairs} content in A and B ({len(scores)} photos, Delta E)")
-        print(f"{'Method':<15}{'Mean':>8}{'Median':>8}{'Worst':>8}")
-        for name, column in zip(METHODS, scores.T):
-            print(f"{name:<15}{column.mean():8.2f}{np.median(column):8.2f}{column.max():8.2f}")
-        print(f"Our model beats Lab transfer on {(scores[:, 2] < scores[:, 1]).sum()} photos")
-
-        # Show the model's best, middle and worst photo, so the picture is honest.
-        order = scores[:, 2].argsort()
-        path = PICTURE_DIR / f"comparison_{args.model.stem}_{pairs}.png"
-        save_picture(images, [order[0], order[len(order) // 2], order[-1]], path)
-        print(f"Saved {path}\nColumns: {', '.join(images[0])}")
+        print(f"\n{pairs.capitalize()} content in A and B: mean Delta E (worst photo), {len(photos)} photos")
+        print(f"{'':<20}" + "".join(f"{method:>16}" for method in METHODS))
+        for name, (images, scores) in evaluate(numbers_model, lut_model, photos, pairs).items():
+            cells = [f"{column.mean():.2f} ({column.max():.1f})" for column in scores.T]
+            print(f"{name:<20}" + "".join(f"{cell:>16}" for cell in cells))
+            # Show the LUT model's best, middle and worst photo, so the picture is honest.
+            order = scores[:, -1].argsort()
+            file = f"lut_{label}_{pairs}_{name.split(' (')[0].replace(' ', '_')}.png"
+            save_picture(images, [order[0], order[len(order) // 2], order[-1]], PICTURE_DIR / file)
+    print(f"\nPictures saved in {PICTURE_DIR}. Columns: {', '.join(images[0])}")
 
 
 if __name__ == "__main__":

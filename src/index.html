@@ -16,29 +16,29 @@
   .frames { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 320px), 1fr)); gap: 16px; margin: 24px 0 16px; }
   .drop { display: block; cursor: pointer; }
   .drop input { position: absolute; opacity: 0; width: 1px; height: 1px; }
-  .box { display: grid; place-items: center; aspect-ratio: 16 / 9; background: #262626; border: 1px dashed #5c5c5c; border-radius: 6px; overflow: hidden; color: #a8a8a8; text-align: center; padding: 12px; }
+  .box { position: relative; display: grid; place-items: center; aspect-ratio: 16 / 9; background: #262626; border: 1px dashed #5c5c5c; border-radius: 6px; overflow: hidden; color: #a8a8a8; text-align: center; padding: 12px; }
   .box.filled { border-style: solid; border-color: #3a3a3a; padding: 0; }
   .drop:hover .box, .drop.over .box { border-color: #b0b0b0; }
   .drop input:focus-visible + .box { outline: 2px solid #e6e6e6; outline-offset: 2px; }
-  img { display: block; width: 100%; height: 100%; object-fit: contain; }
-  button, .download { font: inherit; font-weight: 600; background: #e0e0e0; color: #1c1c1c; border: 0; border-radius: 6px; padding: 10px 20px; cursor: pointer; text-decoration: none; display: inline-block; }
-  button:hover, .download:hover { background: #fff; }
+  img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; }
+  button { font: inherit; font-weight: 600; background: #e0e0e0; color: #1c1c1c; border: 0; border-radius: 6px; padding: 10px 20px; cursor: pointer; text-decoration: none; display: inline-block; }
+  button:hover { background: #fff; }
   button:disabled { background: #3a3a3a; color: #8c8c8c; cursor: default; }
-  button:focus-visible, .download:focus-visible { outline: 2px solid #e6e6e6; outline-offset: 2px; }
+  button:focus-visible { outline: 2px solid #e6e6e6; outline-offset: 2px; }
   #status { min-height: 24px; margin-top: 12px; }
   #status.error { color: #ffb4a8; }
   #result { border-top: 1px solid #3a3a3a; margin-top: 24px; padding-top: 24px; }
-  table { border-collapse: collapse; margin: 8px 0 12px; font-variant-numeric: tabular-nums; }
-  th, td { padding: 8px 20px 8px 0; text-align: right; border-bottom: 1px solid #333; }
-  th:first-child { text-align: left; }
-  thead th { color: #a8a8a8; font-weight: 400; }
-  .download { margin-top: 20px; }
+  .strength { display: flex; align-items: center; gap: 12px; margin: 0 0 20px; max-width: 480px; }
+  .strength label { font-weight: 600; }
+  .strength input { flex: 1; accent-color: #e0e0e0; }
+  .strength output { min-width: 5ch; text-align: right; font-variant-numeric: tabular-nums; }
+  .actions { display: flex; flex-wrap: wrap; gap: 12px; margin-bottom: 12px; }
 </style>
 </head>
 <body>
 <main>
   <h1>Shot Match</h1>
-  <p>Add a reference frame and the shot you want to match. The model finds the lift, gamma and gain that bring the shot closer to the reference.</p>
+  <p>Add a reference frame and the shot you want to match. The model makes a 3D LUT that brings the shot closer to the reference.</p>
 
   <form id="form">
     <div class="frames">
@@ -60,15 +60,18 @@
   <section id="result" hidden>
     <div class="frames" style="margin-top:0">
       <div><h2>Before (B)</h2><div class="box filled"><img id="before" alt="Shot before correction"></div></div>
-      <div><h2>After</h2><div class="box filled"><img id="after" alt="Shot after correction"></div></div>
+      <div><h2>After</h2><div class="box filled"><img id="base" alt=""><img id="after" alt="Shot after correction"></div></div>
     </div>
-    <h2>Correction</h2>
-    <table>
-      <thead><tr><th></th><th scope="col">Red</th><th scope="col">Green</th><th scope="col">Blue</th></tr></thead>
-      <tbody id="numbers"></tbody>
-    </table>
-    <p>Formula per channel: (gain × value + lift) ^ (1 / gamma). These are not the same as the numbers on Resolve's colour wheels.</p>
-    <a class="download" id="download" download="matched.png">Download corrected frame</a>
+    <div class="strength">
+      <label for="strength">Strength</label>
+      <input type="range" id="strength" min="0" max="100" value="100">
+      <output id="amount" for="strength">100%</output>
+    </div>
+    <div class="actions">
+      <button type="button" id="saveLut">Download LUT (.cube)</button>
+      <button type="button" id="saveFrame">Download corrected frame</button>
+    </div>
+    <p>Both downloads use the strength you set. The LUT expects the same kind of image you uploaded, so use Rec.709 frames here and apply it to Rec.709 in Resolve.</p>
   </section>
 </main>
 
@@ -77,7 +80,12 @@ const form = document.getElementById("form");
 const go = document.getElementById("go");
 const status = document.getElementById("status");
 const result = document.getElementById("result");
+const strength = document.getElementById("strength");
+const before = document.getElementById("before");
+const base = document.getElementById("base");
+const after = document.getElementById("after");
 const files = {};
+let lut = null;
 
 function say(text, isError = false) {
   status.textContent = text;
@@ -97,6 +105,49 @@ function choose(input, file) {
   say("");
   go.disabled = !(files.reference && files.shot);
 }
+
+// The corrected frame lies on top of the original. Making it see-through mixes the two.
+function setStrength(value) {
+  strength.value = value;
+  after.style.opacity = value / 100;
+  document.getElementById("amount").textContent = `${value}%`;
+}
+strength.addEventListener("input", () => setStrength(strength.value));
+
+function save(blob, name) {
+  const link = document.createElement("a");
+  link.href = URL.createObjectURL(blob);
+  link.download = name;
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(link.href), 10000);
+}
+
+function cubeText(amount) {
+  const { size, values } = lut;
+  const lines = ['TITLE "Shot match"', `LUT_3D_SIZE ${size}`];
+  for (let i = 0; i < size ** 3; i++) {
+    const input = [i % size, Math.floor(i / size) % size, Math.floor(i / size ** 2)];
+    lines.push(input.map((step, c) => {
+      const original = step / (size - 1);
+      return (original + (values[i * 3 + c] - original) * amount).toFixed(6);
+    }).join(" "));
+  }
+  return lines.join("\n") + "\n";
+}
+
+document.getElementById("saveLut").addEventListener("click", () =>
+  save(new Blob([cubeText(strength.value / 100)], { type: "text/plain" }), "shot_match.cube"));
+
+document.getElementById("saveFrame").addEventListener("click", () => {
+  const canvas = document.createElement("canvas");
+  canvas.width = after.naturalWidth;
+  canvas.height = after.naturalHeight;
+  const context = canvas.getContext("2d");
+  context.drawImage(base, 0, 0, canvas.width, canvas.height);
+  context.globalAlpha = strength.value / 100;
+  context.drawImage(after, 0, 0);
+  canvas.toBlob(blob => save(blob, "matched.png"), "image/png");
+});
 
 for (const drop of document.querySelectorAll(".drop")) {
   const input = drop.querySelector("input");
@@ -124,21 +175,10 @@ form.addEventListener("submit", async e => {
     if (!response.ok) throw new Error(typeof answer.detail === "string" ? answer.detail : "The upload did not work. Try again.");
     if (shot !== files.shot) return say("");
 
-    document.getElementById("before").src = URL.createObjectURL(shot);
-    document.getElementById("after").src = answer.image;
-    document.getElementById("download").href = answer.image;
-    document.getElementById("numbers").replaceChildren(...["lift", "gamma", "gain"].map(name => {
-      const row = document.createElement("tr");
-      const head = document.createElement("th");
-      head.scope = "row";
-      head.textContent = name[0].toUpperCase() + name.slice(1);
-      row.append(head, ...answer[name].map(value => {
-        const cell = document.createElement("td");
-        cell.textContent = value.toFixed(3);
-        return cell;
-      }));
-      return row;
-    }));
+    lut = { size: answer.lut_size, values: answer.lut };
+    before.src = base.src = URL.createObjectURL(shot);
+    after.src = answer.image;
+    setStrength(100);
     result.hidden = false;
     say("");
   } catch (error) {
