@@ -1,4 +1,4 @@
-"""Download 300 random Open Images photos to data/stock, with a credits CSV.
+"""Download 3,000 random Open Images photos to data/stock, with a credits CSV.
 
 Run from the project folder: python src/download_stock.py
 Photos that are already downloaded are skipped, so it is safe to run again.
@@ -7,22 +7,29 @@ Photos that are already downloaded are skipped, so it is safe to run again.
 import csv
 import io
 import random
+import time
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 LIST_URL = "https://storage.googleapis.com/openimages/2018_04/validation/validation-images-with-rotation.csv"
 IMAGE_URL = "https://open-images-dataset.s3.amazonaws.com/validation/{}.jpg"
-COUNT = 300
-SEED = 0  # same seed = same 300 photos every time
+COUNT = 3000
+SEED = 0  # same seed = same photos every time
 DATA_DIR = Path(__file__).resolve().parent.parent / "data"
 STOCK_DIR = DATA_DIR / "stock"
 CREDIT_FIELDS = ["ImageID", "Title", "Author", "AuthorProfileURL", "OriginalLandingURL", "License"]
 
 
-def fetch(url):
-    with urllib.request.urlopen(url, timeout=30) as response:
-        return response.read()
+def fetch(url, tries=3):
+    for attempt in range(1, tries + 1):
+        try:
+            with urllib.request.urlopen(url, timeout=30) as response:
+                return response.read()
+        except OSError:
+            if attempt == tries:
+                raise
+            time.sleep(2 * attempt)
 
 
 def download(row):
@@ -45,7 +52,7 @@ def main():
         writer.writeheader()
         writer.writerows(chosen)
 
-    with ThreadPoolExecutor(8) as pool:
+    with ThreadPoolExecutor(16) as pool:
         list(pool.map(download, chosen))
     print(f"{len(list(STOCK_DIR.glob('*.jpg')))} photos in {STOCK_DIR}")
 

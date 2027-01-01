@@ -1,6 +1,6 @@
 """Synthetic training data for shot matching."""
 
-import random
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import torch
@@ -10,8 +10,9 @@ from torchvision.transforms.functional import pil_to_tensor
 
 STOCK_DIR = Path(__file__).resolve().parent.parent / "data" / "stock"
 IMAGE_SIZE = 224
-VAL_COUNT = 45  # photos kept aside to check the model on
-SKIP = {"6df3288942e723d8"}  # nearly black, so the grade is almost invisible
+VAL_LIST = Path(__file__).resolve().parent / "val_ids.txt"  # 45 photos kept aside to check the model on
+# Nearly black photos, where the grade is almost invisible.
+SKIP = {"6df3288942e723d8", "33fdfaaf0abc0e9a", "ff3b0f416f26fed5"}
 
 # Lowest and highest value for each of the 9 numbers: lift RGB, gamma RGB, gain RGB.
 PARAM_MIN = torch.tensor([-0.05] * 3 + [0.8] * 3 + [0.8] * 3)
@@ -43,18 +44,25 @@ def random_grade(generator=None):
 
 
 def split_photos(folder=STOCK_DIR):
-    """Return (training paths, validation paths). The split is the same every time."""
-    paths = sorted(p for p in Path(folder).glob("*.jpg") if p.stem not in SKIP)
-    if len(paths) <= VAL_COUNT:
-        raise FileNotFoundError(f"Not enough photos in {folder}. Run src/download_stock.py first.")
-    random.Random(0).shuffle(paths)
-    return paths[VAL_COUNT:], paths[:VAL_COUNT]
+    """Return (training paths, validation paths).
+
+    The validation photos are listed in val_ids.txt, so they stay the same
+    when we add more photos, and scores can still be compared.
+    """
+    val_ids = VAL_LIST.read_text().split()
+    paths = {p.stem: p for p in sorted(Path(folder).glob("*.jpg")) if p.stem not in SKIP}
+    missing = [i for i in val_ids if i not in paths]
+    if missing:
+        raise FileNotFoundError(f"{len(missing)} validation photos missing. Run src/download_stock.py first.")
+    val_paths = [paths.pop(i) for i in val_ids]
+    return list(paths.values()), val_paths
 
 
-def load_photo(path, size):
-    """Load a photo as a (3, size, size) tensor of whole numbers 0-255."""
+def load_photo(path):
+    """Load a photo at two sizes, 224 and 448, as tensors of whole numbers 0-255."""
     with Image.open(path) as photo:
-        return pil_to_tensor(photo.convert("RGB").resize((size, size)))
+        photo = photo.convert("RGB")
+        return tuple(pil_to_tensor(photo.resize((s, s))) for s in (IMAGE_SIZE, IMAGE_SIZE * 2))
 
 
 def different_crops(photo, generator=None):
@@ -87,9 +95,9 @@ class ShotMatchDataset(Dataset):
     def __init__(self, paths, pairs="mix", fixed=False):
         if pairs not in ("same", "different", "mix"):
             raise ValueError(f"Unknown pairs setting: {pairs}")
-        # Small enough to keep in memory: 254 photos take about 190 MB.
-        self.whole = [load_photo(path, IMAGE_SIZE) for path in paths]
-        self.large = [load_photo(path, IMAGE_SIZE * 2) for path in paths]
+        # Kept in memory so training is fast: 3,000 photos take about 2.3 GB.
+        with ThreadPoolExecutor(8) as pool:
+            self.whole, self.large = zip(*pool.map(load_photo, paths))
         self.pairs = pairs
         self.fixed = fixed
 

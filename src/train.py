@@ -23,7 +23,10 @@ def train_one_epoch(model, loader, optimizer, device):
     total = 0
     for a, b, params in loader:
         a, b, target = a.to(device), b.to(device), scale_params(params.to(device))
-        loss = mse_loss(model(a, b), target)
+        # Mixed precision: use shorter numbers where it is safe, which is faster on the GPU.
+        with torch.autocast(device, torch.bfloat16):
+            output = model(a, b)
+        loss = mse_loss(output.float(), target)
         optimizer.zero_grad()
         loss.backward()
         optimizer.step()
@@ -44,7 +47,7 @@ def validate(model, loader, device):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--epochs", type=int, default=200)
+    parser.add_argument("--epochs", type=int, default=60)
     parser.add_argument("--batch-size", type=int, default=32)
     parser.add_argument("--lr", type=float, default=1e-3)
     parser.add_argument("--out", type=Path, default=MODEL_PATH)
@@ -59,7 +62,7 @@ def main():
         for pairs in ("same", "different")
     )
 
-    model = ShotMatchModel(pretrained=True).to(device)
+    model = ShotMatchModel(pretrained=True).to(device, memory_format=torch.channels_last)
     optimizer = torch.optim.Adam(model.parameters(), lr=args.lr)
     # Big steps at first, then smaller and smaller steps to settle on a good answer.
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, args.epochs)
@@ -76,7 +79,7 @@ def main():
         if val_loss < best:
             best = val_loss
             torch.save(model.state_dict(), args.out)
-        if epoch == 1 or epoch % 10 == 0 or epoch == args.epochs:
+        if epoch == 1 or epoch % 5 == 0 or epoch == args.epochs:
             print(f"epoch {epoch:3d}  train {train_loss:.4f}  val same {same_loss:.4f}  "
                   f"val different {different_loss:.4f}  "
                   f"best {best:.4f}  {time.time() - start:.0f}s", flush=True)
